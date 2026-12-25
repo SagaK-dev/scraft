@@ -11,12 +11,17 @@ import org.bukkit.command.CommandSender;
 import org.bukkit.configuration.file.YamlConfiguration;
 import org.bukkit.entity.Player;
 import org.bukkit.event.EventHandler;
+import org.bukkit.event.EventPriority;
 import org.bukkit.event.Listener;
 import org.bukkit.event.block.Action;
 import org.bukkit.event.inventory.InventoryClickEvent;
+import org.bukkit.event.inventory.InventoryDragEvent;
 import org.bukkit.event.player.AsyncPlayerChatEvent;
 import org.bukkit.event.player.PlayerInteractEvent;
+import org.bukkit.event.player.PlayerQuitEvent;
 import org.bukkit.inventory.Inventory;
+import org.bukkit.inventory.InventoryHolder;
+import org.bukkit.inventory.EquipmentSlot;
 import org.bukkit.inventory.ItemStack;
 import org.bukkit.inventory.Recipe;
 import org.bukkit.inventory.ShapedRecipe;
@@ -29,7 +34,6 @@ import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.HashMap;
-import java.util.HashSet;
 import java.util.Iterator;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -38,6 +42,7 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.ConcurrentHashMap;
 
 public final class SmartCraftWarehousePlugin extends JavaPlugin implements CommandExecutor, Listener {
     private static final String MAIN_GUI_TITLE = ChatColor.DARK_AQUA + "SmartCraft";
@@ -47,7 +52,7 @@ public final class SmartCraftWarehousePlugin extends JavaPlugin implements Comma
     private static final int RESULTS_PER_PAGE = 45;
 
     private final Map<UUID, SelectionMode> selectionModes = new HashMap<>();
-    private final Set<UUID> awaitingSearch = new HashSet<>();
+    private final Set<UUID> awaitingSearch = ConcurrentHashMap.newKeySet();
     private final Map<UUID, SearchState> searchStates = new HashMap<>();
     private final Map<UUID, RecipeState> recipeStates = new HashMap<>();
     private final Map<UUID, Set<String>> favoritesCache = new HashMap<>();
@@ -144,7 +149,7 @@ public final class SmartCraftWarehousePlugin extends JavaPlugin implements Comma
     }
 
     private void openMainGui(Player player) {
-        Inventory inventory = Bukkit.createInventory(null, 27, MAIN_GUI_TITLE);
+        Inventory inventory = createMenu(27, MAIN_GUI_TITLE);
         inventory.setItem(10, menuItem(Material.COMPASS, ChatColor.AQUA + "アイテムを検索",
                 List.of(ChatColor.GRAY + "日本語名または英語IDで検索", ChatColor.YELLOW + "クリックして検索語を入力")));
         inventory.setItem(12, menuItem(Material.NETHER_STAR, ChatColor.GOLD + "お気に入り",
@@ -172,7 +177,12 @@ public final class SmartCraftWarehousePlugin extends JavaPlugin implements Comma
         if (!awaitingSearch.remove(uuid)) return;
         event.setCancelled(true);
         String query = event.getMessage().trim();
-        Bukkit.getScheduler().runTask(this, () -> openSearchResults(event.getPlayer(), query, 0));
+        Player player = event.getPlayer();
+        Bukkit.getScheduler().runTask(this, () -> {
+            if (player.isOnline() && player.hasPermission("smartcraft.use")) {
+                openSearchResults(player, query, 0);
+            }
+        });
     }
 
     private void openSearchResults(Player player, String query, int requestedPage) {
@@ -216,7 +226,7 @@ public final class SmartCraftWarehousePlugin extends JavaPlugin implements Comma
         int maxPage = Math.max(0, (results.size() - 1) / RESULTS_PER_PAGE);
         int page = Math.max(0, Math.min(requestedPage, maxPage));
         String title = favoritesOnly ? FAVORITES_GUI_TITLE : SEARCH_GUI_TITLE;
-        Inventory inventory = Bukkit.createInventory(null, 54, title);
+        Inventory inventory = createMenu(54, title);
         int start = page * RESULTS_PER_PAGE;
         int end = Math.min(results.size(), start + RESULTS_PER_PAGE);
         Set<String> favs = favorites(player.getUniqueId());
@@ -240,7 +250,7 @@ public final class SmartCraftWarehousePlugin extends JavaPlugin implements Comma
     private void openRecipeGui(Player player, Material material, int requestedIndex, boolean fromFavorites) {
         List<Recipe> recipes = findRecipes(material);
         int index = recipes.isEmpty() ? 0 : Math.max(0, Math.min(requestedIndex, recipes.size() - 1));
-        Inventory inventory = Bukkit.createInventory(null, 54, RECIPE_GUI_TITLE);
+        Inventory inventory = createMenu(54, RECIPE_GUI_TITLE);
         inventory.setItem(4, menuItem(material, ChatColor.WHITE + JapaneseItemNames.name(material),
                 List.of(ChatColor.GRAY + "ID: " + material.getKey())));
 
@@ -318,20 +328,80 @@ public final class SmartCraftWarehousePlugin extends JavaPlugin implements Comma
         return item;
     }
 
+    private static final class MenuHolder implements InventoryHolder {
+        private Inventory inventory;
+
+        @Override
+        public Inventory getInventory() {
+            return inventory;
+        }
+    }
+
+    private Inventory createMenu(int size, String title) {
+        MenuHolder holder = new MenuHolder();
+        holder.inventory = Bukkit.createInventory(holder, size, title);
+        return holder.inventory;
+    }
+
     @EventHandler
     public void onInventoryClick(InventoryClickEvent event) {
-        String title = event.getView().getTitle();
-        if (!title.equals(MAIN_GUI_TITLE) && !title.equals(SEARCH_GUI_TITLE) && !title.equals(FAVORITES_GUI_TITLE) && !title.equals(RECIPE_GUI_TITLE)) return;
+        Inventory top = event.getView().getTopInventory();
+        if (!(top.getHolder() instanceof MenuHolder)) return;
         event.setCancelled(true);
         if (!(event.getWhoClicked() instanceof Player player)) return;
+        int rawSlot = event.getRawSlot();
+        if (rawSlot < 0 || rawSlot >= top.getSize()) return;
+        String title = event.getView().getTitle();
+        boolean shiftClick = event.isShiftClick();
+        boolean rightClick = event.isRightClick();
+        boolean leftClick = event.isLeftClick();
+        // Bukkit forbids opening/closing another inventory inside InventoryClickEvent.
+        Bukkit.getScheduler().runTask(this, () -> {
+            if (player.isOnline() && player.hasPermission("smartcraft.use")
+                    && player.getOpenInventory().getTopInventory().equals(top)) {
+                handleMenuClick(player, title, rawSlot, shiftClick, rightClick, leftClick);
+            }
+        });
+    }
 
+    @EventHandler
+    public void onInventoryDrag(InventoryDragEvent event) {
+        if (event.getView().getTopInventory().getHolder() instanceof MenuHolder) {
+            event.setCancelled(true);
+        }
+    }
+
+    @EventHandler
+    public void onQuit(PlayerQuitEvent event) {
+        UUID id = event.getPlayer().getUniqueId();
+        awaitingSearch.remove(id);
+        selectionModes.remove(id);
+        searchStates.remove(id);
+        recipeStates.remove(id);
+        favoritesCache.remove(id);
+    }
+
+    private void beginStorageSelection(Player player, SelectionMode mode) {
+        if (!player.hasPermission("smartcraft.storage")) {
+            player.sendMessage(ChatColor.RED + "素材チェストを管理する権限がありません。");
+            return;
+        }
+        player.closeInventory();
+        selectionModes.put(player.getUniqueId(), mode);
+        player.sendMessage(mode == SelectionMode.ADD
+                ? ChatColor.GREEN + "登録するチェストを左クリックしてください。"
+                : ChatColor.YELLOW + "登録解除するチェストを左クリックしてください。");
+    }
+
+    private void handleMenuClick(Player player, String title, int rawSlot, boolean shiftClick,
+                                 boolean rightClick, boolean leftClick) {
         if (title.equals(MAIN_GUI_TITLE)) {
-            switch (event.getRawSlot()) {
+            switch (rawSlot) {
                 case 10 -> beginSearch(player);
                 case 12 -> openFavorites(player, 0);
                 case 14 -> { player.closeInventory(); player.sendMessage(ChatColor.GREEN + "確認したいチェストをクリックしてください。"); }
-                case 16 -> { player.closeInventory(); selectionModes.put(player.getUniqueId(), SelectionMode.ADD); player.sendMessage(ChatColor.GREEN + "登録するチェストを左クリックしてください。"); }
-                case 18 -> { player.closeInventory(); selectionModes.put(player.getUniqueId(), SelectionMode.REMOVE); player.sendMessage(ChatColor.YELLOW + "登録解除するチェストを左クリックしてください。"); }
+                case 16 -> beginStorageSelection(player, SelectionMode.ADD);
+                case 18 -> beginStorageSelection(player, SelectionMode.REMOVE);
                 case 22 -> player.closeInventory();
                 default -> { }
             }
@@ -341,7 +411,7 @@ public final class SmartCraftWarehousePlugin extends JavaPlugin implements Comma
         if (title.equals(SEARCH_GUI_TITLE) || title.equals(FAVORITES_GUI_TITLE)) {
             SearchState state = searchStates.get(player.getUniqueId());
             if (state == null) return;
-            int slot = event.getRawSlot();
+            int slot = rawSlot;
             if (slot == 45 && state.page() > 0) { openResultPage(player, state.query(), state.page() - 1, state.results(), state.favoritesOnly()); return; }
             if (slot == 53) { openResultPage(player, state.query(), state.page() + 1, state.results(), state.favoritesOnly()); return; }
             if (slot == 48) { openMainGui(player); return; }
@@ -349,26 +419,26 @@ public final class SmartCraftWarehousePlugin extends JavaPlugin implements Comma
             int index = state.page() * RESULTS_PER_PAGE + slot;
             if (index >= state.results().size()) return;
             Material material = state.results().get(index);
-            if (event.isShiftClick() && event.isRightClick()) {
+            if (shiftClick && rightClick) {
                 toggleFavorite(player, material);
                 if (state.favoritesOnly()) openFavorites(player, state.page());
                 else openResultPage(player, state.query(), state.page(), state.results(), false);
                 return;
             }
-            if (event.isLeftClick() || event.isRightClick()) openRecipeGui(player, material, 0, state.favoritesOnly());
+            if (leftClick || rightClick) openRecipeGui(player, material, 0, state.favoritesOnly());
             return;
         }
 
         RecipeState state = recipeStates.get(player.getUniqueId());
         if (state == null) return;
-        int slot = event.getRawSlot();
+        int slot = rawSlot;
         if (slot == 45 && state.index() > 0) openRecipeGui(player, state.material(), state.index() - 1, state.fromFavorites());
         else if (slot == 53 && state.index() < state.recipes().size() - 1) openRecipeGui(player, state.material(), state.index() + 1, state.fromFavorites());
         else if (slot == 48) {
             SearchState previous = searchStates.get(player.getUniqueId());
             if (previous == null) openMainGui(player);
             else openResultPage(player, previous.query(), previous.page(), previous.results(), previous.favoritesOnly());
-        } else if (slot == 49 && event.isShiftClick() && event.isRightClick()) {
+        } else if (slot == 49 && shiftClick && rightClick) {
             toggleFavorite(player, state.material());
             openRecipeGui(player, state.material(), state.index(), state.fromFavorites());
         }
@@ -400,14 +470,23 @@ public final class SmartCraftWarehousePlugin extends JavaPlugin implements Comma
         return item;
     }
 
-    @EventHandler
+    @EventHandler(priority = EventPriority.HIGH, ignoreCancelled = true)
     public void onChestClick(PlayerInteractEvent event) {
+        if (event.getHand() != EquipmentSlot.HAND) return;
         if (event.getAction() != Action.LEFT_CLICK_BLOCK && event.getAction() != Action.RIGHT_CLICK_BLOCK) return;
         Block block = event.getClickedBlock();
         if (block == null || !isChest(block.getType())) return;
         Player player = event.getPlayer();
         String key = locationKey(block.getLocation());
-        SelectionMode mode = selectionModes.remove(player.getUniqueId());
+        SelectionMode mode = selectionModes.get(player.getUniqueId());
+        if (mode != null && event.getAction() != Action.LEFT_CLICK_BLOCK) return;
+        mode = selectionModes.remove(player.getUniqueId());
+        if (mode != null && (!player.hasPermission("smartcraft.use")
+                || !player.hasPermission("smartcraft.storage"))) {
+            event.setCancelled(true);
+            player.sendMessage(ChatColor.RED + "素材チェストを管理する権限がありません。");
+            return;
+        }
 
         if (mode == SelectionMode.ADD) {
             event.setCancelled(true);
